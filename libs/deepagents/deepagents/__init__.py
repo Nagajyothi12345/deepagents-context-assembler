@@ -6,6 +6,7 @@ from deepagents.graph import (
     create_deep_agent,
 )
 from deepagents.middleware.async_subagents import AsyncSubAgent, AsyncSubAgentMiddleware
+from deepagents.middleware.context_assembly import ContextAssemblyMiddleware
 from deepagents.middleware.filesystem import FilesystemMiddleware, FilesystemPermission, FsToolName
 from deepagents.middleware.memory import MemoryMiddleware
 from deepagents.middleware.rubric import RubricMiddleware
@@ -29,6 +30,7 @@ __all__ = [
     "AsyncSubAgent",
     "AsyncSubAgentMiddleware",
     "CompiledSubAgent",
+    "ContextAssemblyMiddleware",
     "DeepAgentState",
     "FilesystemMiddleware",
     "FilesystemPermission",

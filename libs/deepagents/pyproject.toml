@@ -76,6 +76,9 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.package-data]
 "*" = ["py.typed", "*.md"]
 
+[tool.setuptools.packages.find]
+include = ["deepagents", "deepagents.*"]
+
 [tool.ruff]
 line-length = 150
 

@@ -267,3 +267,5 @@ node_modules/
 
 # Generated at build time by libs/code/hatch_build.py (stamps the release commit)
 libs/code/deepagents_code/_build_info.py
+# Local context-assembly receipts, original-content database, and build artifacts.
+/libs/deepagents/results/

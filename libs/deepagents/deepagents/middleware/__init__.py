@@ -52,6 +52,7 @@ from deepagents.middleware.async_subagents import (
     AsyncSubAgentMiddleware,
     TaskEvent,
 )
+from deepagents.middleware.context_assembly import ContextAssemblyMiddleware
 from deepagents.middleware.filesystem import FilesystemMiddleware, FilesystemPermission
 from deepagents.middleware.memory import MemoryMiddleware
 from deepagents.middleware.rubric import (
@@ -88,6 +89,7 @@ __all__ = [
     "AsyncSubAgent",
     "AsyncSubAgentMiddleware",
     "CompiledSubAgent",
+    "ContextAssemblyMiddleware",
     "CriterionEval",
     "CriterionFail",
     "CriterionPass",

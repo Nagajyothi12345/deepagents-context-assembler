@@ -1,0 +1,26 @@
+{
+  "created_for": "Deep Agents context assembly extension",
+  "upstream_url": "https://github.com/langchain-ai/deepagents",
+  "base_commit": "0e76f59e1fd9df53ff5c5f55856a2ace0dc4ce26",
+  "sdk_version": "0.7.40",
+  "verified_at_utc": "2026-11-19T02:04:58.361931+00:00",
+  "plan": "implementation-notes.md",
+  "validation": "Local validation summary; detailed generated reports are excluded from the source tree.",
+  "source_inventory": "libs/deepagents/results/source-inventory.json",
+  "runtime_dependencies_added": [],
+  "source_changes": [
+    "deepagents.context_assembly package",
+    "ContextAssemblyMiddleware",
+    "optional context_assembler argument to create_deep_agent",
+    "public exports",
+    "explicit package discovery",
+    "offline demo and behavior tests",
+    "generated-result ignore rule"
+  ],
+  "provider_evaluation_run": false,
+  "guide": "guide.md",
+  "validation_scope": "Full SDK unit suite plus local sandbox and extension rerun; Linux/Python 3.12",
+  "combined_unique_tests_passed": 3988,
+  "extension_tests_passed": 75,
+  "status": "Experimental extension; not part of the upstream Deep Agents release."
+}
