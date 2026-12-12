@@ -68,6 +68,10 @@ class AssemblyPolicy:
         category_caps: Optional hard charges per category.
         required_sources: Sources that must have at least one retained item.
         max_materials: Bound on evidence plus historical groups and tool schemas.
+        excerpt_targets: Descending local text budgets tried when shortening non-verbatim evidence.
+        neighbor_window: Number of adjacent sentences kept around matched/protected spans when budget allows.
+        tool_output_offload_threshold: Optional size threshold above which outgoing ToolMessages are offloaded.
+        cache_friendly: Keep tool schemas in deterministic sorted order for KV-cache prefix stability.
     """
 
     context_window: int
@@ -77,6 +81,10 @@ class AssemblyPolicy:
     category_caps: Mapping[Kind, int] = field(default_factory=dict)
     required_sources: tuple[str, ...] = ()
     max_materials: int = 256
+    excerpt_targets: tuple[int, ...] = (512, 256, 128, 0)
+    neighbor_window: int = 1
+    tool_output_offload_threshold: int | None = None
+    cache_friendly: bool = True
 
     def __post_init__(self) -> None:
         """Reject invalid budgets and copy category caps into immutable storage."""
@@ -93,8 +101,21 @@ class AssemblyPolicy:
         if any(kind not in KINDS or type(cap) is not int or cap < 0 for kind, cap in self.category_caps.items()):
             msg = "Category caps must use supported kinds and nonnegative integers"
             raise ValueError(msg)
+        targets = tuple(self.excerpt_targets)
+        if not targets or any(type(target) is not int or target < 0 for target in targets):
+            msg = "excerpt_targets must be a nonempty sequence of nonnegative integers"
+            raise ValueError(msg)
+        if type(self.neighbor_window) is not int or self.neighbor_window < 0:
+            msg = "neighbor_window must be a nonnegative integer"
+            raise ValueError(msg)
+        if self.tool_output_offload_threshold is not None and (
+            type(self.tool_output_offload_threshold) is not int or self.tool_output_offload_threshold <= 0
+        ):
+            msg = "tool_output_offload_threshold must be a positive integer or None"
+            raise ValueError(msg)
         object.__setattr__(self, "category_caps", MappingProxyType(dict(self.category_caps)))
         object.__setattr__(self, "required_sources", tuple(self.required_sources))
+        object.__setattr__(self, "excerpt_targets", targets)
 
     @property
     def input_limit(self) -> int:
@@ -134,3 +155,6 @@ class AssemblyReport:
     category_tokens: dict[Kind, int]
     decisions: tuple[Decision, ...]
     status: str = "admitted"
+    prefix_hash: str = ""
+    cache_prefix_stable: bool | None = None
+    offloaded_tool_outputs: int = 0

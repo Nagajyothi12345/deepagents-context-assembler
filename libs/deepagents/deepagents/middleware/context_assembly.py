@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import json
+import hashlib
 from collections.abc import Awaitable, Callable, Sequence
 from typing import cast
 
@@ -19,28 +19,31 @@ from deepagents.context_assembly import (
     ContextAssembler,
     ContextMaterial,
     RequestCounter,
+    Scorer,
     Selection,
+    canonical_json,
 )
 
 MaterialProvider = Callable[[ModelRequest], Sequence[ContextMaterial]]
+_OFFLOAD_HEAD_LINES = 3
+_OFFLOAD_TAIL_LINES = 2
+_OFFLOAD_HEAD_CHARS = 240
+_OFFLOAD_TAIL_CHARS = 160
 
 
-def _json(value: object) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-
-def _tool_name(tool: BaseTool | dict) -> str:
-    schema = convert_to_openai_tool(tool)
+def _tool_schema_and_name(tool: BaseTool | dict) -> tuple[dict[str, object], str]:
+    schema = cast("dict[str, object]", convert_to_openai_tool(tool))
     function = schema.get("function", {})
-    name = function.get("name", schema.get("name", schema.get("type")))
+    func_name = function.get("name") if isinstance(function, dict) else None
+    name = func_name or schema.get("name") or schema.get("type")
     if not isinstance(name, str) or not name:
         msg = "A tool schema needs a function name or native tool type"
         raise ValueError(msg)
-    return name
+    return schema, name
 
 
 def _evidence_text(item: Selection) -> str:
-    provenance = _json({"id": item.material.id, "source": item.material.source, "artifact": item.artifact_id})
+    provenance = canonical_json({"id": item.material.id, "source": item.material.source, "artifact": item.artifact_id})
     suffix = "\n[Excerpt; recover the original with recover_context_artifact.]" if item.action == "excerpted" else ""
     return f"[Context evidence {provenance}]\n{item.text}{suffix}"
 
@@ -66,6 +69,7 @@ class ContextAssemblyMiddleware(AgentMiddleware):
         optional_tools: Tools permitted to be omitted from the visible schemas.
         on_report: Callback after durable report storage and before model execution.
         output_parameter: Provider-supported output-limit keyword.
+        scorer: Optional custom relevance scorer overriding deterministic BM25-lite.
 
     Async calls offload synchronous preparation to a worker thread. Evidence
     providers, counters, and report callbacks must support that execution context.
@@ -82,6 +86,7 @@ class ContextAssemblyMiddleware(AgentMiddleware):
         optional_tools: Sequence[str] = (),
         on_report: Callable[[AssemblyReport], None] | None = None,
         output_parameter: str = "max_tokens",
+        scorer: Scorer | None = None,
     ) -> None:
         """Configure final-request assembly and register scoped recovery."""
         self.policy, self.store = policy, store
@@ -89,6 +94,7 @@ class ContextAssemblyMiddleware(AgentMiddleware):
         self._materials = () if callable(materials) else tuple(materials)
         self.counter = counter or RequestCounter()
         self.optional_tools, self.on_report = frozenset(optional_tools), on_report
+        self.scorer = scorer
         if output_parameter not in {"max_tokens", "max_completion_tokens", "max_output_tokens"}:
             msg = "Choose a supported output-limit parameter"
             raise ValueError(msg)
@@ -134,11 +140,47 @@ class ContextAssemblyMiddleware(AgentMiddleware):
             groups[-1].append(message)
         return groups
 
+    def _offload_tool_messages(self, messages: Sequence[AnyMessage]) -> tuple[list[AnyMessage], int]:
+        """Offload oversized ToolMessage payloads to the artifact store without mutating state."""
+        threshold = self.policy.tool_output_offload_threshold
+        if threshold is None:
+            return list(messages), 0
+        updated: list[AnyMessage] = []
+        offloaded = 0
+        for message in messages:
+            if isinstance(message, ToolMessage) and not _has_media(message):
+                raw_text = message.text
+                if self.counter.text(raw_text) > threshold:
+                    artifact_id = self.store.put(raw_text)
+                    lines = raw_text.splitlines()
+                    preview_head = "\n".join(lines[:_OFFLOAD_HEAD_LINES])[:_OFFLOAD_HEAD_CHARS]
+                    preview_tail = (
+                        "\n".join(lines[-_OFFLOAD_TAIL_LINES:])[-_OFFLOAD_TAIL_CHARS:]
+                        if len(lines) > _OFFLOAD_HEAD_LINES + _OFFLOAD_TAIL_LINES
+                        else ""
+                    )
+                    header = canonical_json(
+                        {
+                            "artifact": artifact_id,
+                            "lines": len(lines),
+                            "tool_call_id": message.tool_call_id,
+                        }
+                    )
+                    parts = [f"[Offloaded tool output {header}]", preview_head]
+                    if preview_tail:
+                        parts.extend(["[...]", preview_tail])
+                    parts.append("[Recover full output with recover_context_artifact.]")
+                    updated.append(message.model_copy(update={"content": "\n".join(parts)}))
+                    offloaded += 1
+                    continue
+            updated.append(message)
+        return updated, offloaded
+
     def _history_materials(self, groups: list[list[AnyMessage]]) -> list[ContextMaterial]:
         return [
             ContextMaterial(
                 f"history/{index}",
-                _json(messages_to_dict(group)),
+                canonical_json(messages_to_dict(group)),
                 f"conversation/{index}",
                 "history",
                 priority=(index + 1) / max(len(groups), 1),
@@ -152,19 +194,23 @@ class ContextAssemblyMiddleware(AgentMiddleware):
             for index, group in enumerate(groups)
         ]
 
-    def _tool_materials(self, request: ModelRequest, tools: list) -> list[ContextMaterial]:
+    def _tool_materials(
+        self,
+        request: ModelRequest,
+        tool_entries: Sequence[tuple[BaseTool | dict, dict[str, object], str]],
+    ) -> list[ContextMaterial]:
         forced = request.tool_choice
         forced_name = forced.get("function", {}).get("name", forced.get("name", forced.get("type"))) if isinstance(forced, dict) else forced
         return [
             ContextMaterial(
-                f"tool/{_tool_name(tool)}",
-                _json(convert_to_openai_tool(tool)),
-                f"tool-schema/{_tool_name(tool)}",
+                f"tool/{name}",
+                canonical_json(schema),
+                f"tool-schema/{name}",
                 "tool",
-                required=_tool_name(tool) == self.tools[0].name or _tool_name(tool) not in self.optional_tools or _tool_name(tool) == forced_name,
+                required=name == self.tools[0].name or name not in self.optional_tools or name == forced_name,
                 verbatim=True,
             )
-            for tool in tools
+            for _, schema, name in tool_entries
         ]
 
     @staticmethod
@@ -190,6 +236,25 @@ class ContextAssemblyMiddleware(AgentMiddleware):
             msg = "Unanswered tool calls in assembled request"
             raise ValueError(msg)
 
+    def _prepare_tools(self, request: ModelRequest) -> list[tuple[BaseTool | dict, dict[str, object], str]]:
+        """Validate, precompute schemas for, and optionally sort visible tools."""
+        tool_entries: list[tuple[BaseTool | dict, dict[str, object], str]] = []
+        recovery_present = False
+        for tool in request.tools:
+            schema, name = _tool_schema_and_name(tool)
+            if name == self.tools[0].name:
+                if tool is not self.tools[0]:
+                    msg = "The tool name recover_context_artifact is reserved for scoped recovery"
+                    raise ValueError(msg)
+                recovery_present = True
+            tool_entries.append((tool, schema, name))
+        if not recovery_present:
+            recovery_schema, recovery_name = _tool_schema_and_name(self.tools[0])
+            tool_entries.append((self.tools[0], recovery_schema, recovery_name))
+        if self.policy.cache_friendly:
+            tool_entries.sort(key=lambda entry: entry[2])
+        return tool_entries
+
     def prepare(self, request: ModelRequest) -> tuple[ModelRequest, AssemblyReport]:
         """Create and audit an outgoing request without modifying its state.
 
@@ -202,29 +267,40 @@ class ContextAssemblyMiddleware(AgentMiddleware):
         self._validate(request)
         self._protocol(request.messages)
         base = request.override(model_settings=self._settings(request))
-        groups = self._groups(request.messages)
-        query = next((message.text for message in reversed(request.messages) if isinstance(message, HumanMessage)), "")
-        tools = list(request.tools)
-        if any(_tool_name(tool) == self.tools[0].name and tool is not self.tools[0] for tool in tools):
-            msg = "The tool name recover_context_artifact is reserved for scoped recovery"
-            raise ValueError(msg)
-        if not any(_tool_name(tool) == self.tools[0].name for tool in tools):
-            tools.extend(self.tools)
+        outgoing_messages, offloaded_count = self._offload_tool_messages(request.messages)
+        groups = self._groups(outgoing_messages)
+        query = next((message.text for message in reversed(outgoing_messages) if isinstance(message, HumanMessage)), "")
+        tool_entries = self._prepare_tools(request)
+
         external = list(self._provider(request) if self._provider is not None else self._materials)
         if any(item.id.startswith(("history/", "tool/")) for item in external):
             msg = "Evidence IDs must not use reserved history/ or tool/ prefixes"
             raise ValueError(msg)
-        candidates = [*self._history_materials(groups), *self._tool_materials(request, tools), *external]
+        candidates = [*self._history_materials(groups), *self._tool_materials(request, tool_entries), *external]
 
-        def render(selected: Sequence[Selection]) -> ModelRequest:
+        def render_with_schemas(selected: Sequence[Selection]) -> tuple[ModelRequest, list[dict[str, object]]]:
             ids = {item.material.id for item in selected}
             messages = [message for index, group in enumerate(groups) if f"history/{index}" in ids for message in group]
             evidence = [_evidence_text(item) for item in selected if not item.material.id.startswith(("history/", "tool/"))]
             position = next((index for index in range(len(messages) - 1, -1, -1) if isinstance(messages[index], HumanMessage)), len(messages))
             if evidence:
                 messages.insert(position, HumanMessage(content="\n\n".join(evidence), name="context_evidence"))
-            visible_tools = [tool for tool in tools if f"tool/{_tool_name(tool)}" in ids]
-            return base.override(messages=messages, tools=visible_tools)
+            visible_tools: list[BaseTool | dict] = []
+            visible_schemas: list[dict[str, object]] = []
+            for tool, schema, name in tool_entries:
+                if f"tool/{name}" in ids:
+                    visible_tools.append(tool)
+                    visible_schemas.append(schema)
+            return base.override(messages=messages, tools=visible_tools), visible_schemas
+
+        def compute_prefix_hash(selected: Sequence[Selection]) -> str:
+            ids = {item.material.id for item in selected}
+            visible_schemas = [schema for _, schema, name in tool_entries if f"tool/{name}" in ids]
+            prefix_payload = {
+                "system": messages_to_dict([base.system_message]) if base.system_message else [],
+                "tools": visible_schemas,
+            }
+            return hashlib.sha256(canonical_json(prefix_payload).encode("utf-8")).hexdigest()
 
         assembler = ContextAssembler(
             self.policy,
@@ -232,14 +308,22 @@ class ContextAssemblyMiddleware(AgentMiddleware):
             count_text=self.counter.text,
             counter_name=self.counter.name,
             counting_mode=self.counter.mode,
+            scorer=self.scorer,
         )
+
+        def measure_selection(selected: Sequence[Selection]) -> int:
+            rendered, visible_schemas = render_with_schemas(selected)
+            return self.counter.request(rendered, tool_schemas=visible_schemas)
+
         result = assembler.assemble(
             query,
             candidates,
-            measure=lambda selected: self.counter.request(render(selected)),
+            measure=measure_selection,
             charge=lambda item: self.counter.text(item.text if item.material.id.startswith(("history/", "tool/")) else _evidence_text(item)),
+            prefix_hash_fn=compute_prefix_hash,
+            offloaded_tool_outputs=offloaded_count,
         )
-        prepared = render(result.selections)
+        prepared, _ = render_with_schemas(result.selections)
         self._protocol(prepared.messages)
         if self.on_report:
             self.on_report(result.report)

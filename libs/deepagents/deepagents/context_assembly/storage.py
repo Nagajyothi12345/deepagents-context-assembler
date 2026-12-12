@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from deepagents.context_assembly.models import AssemblyReport
 
@@ -70,13 +70,29 @@ class ContextArtifactStore:
         Returns:
             SHA-256 artifact identifier.
         """
-        artifact_id = hashlib.sha256(content.encode()).hexdigest()
+        return self.put_many((content,))[0]
+
+    def put_many(self, contents: Sequence[str]) -> list[str]:
+        """Commit multiple originals in a single SQLite transaction.
+
+        Args:
+            contents: Complete original texts.
+
+        Returns:
+            SHA-256 artifact identifiers in input order.
+        """
+        if not contents:
+            return []
+        expires = self.clock() + self.ttl_seconds
+        rows: list[tuple[str, str, str, float]] = []
+        ids: list[str] = []
+        for content in contents:
+            artifact_id = hashlib.sha256(content.encode()).hexdigest()
+            ids.append(artifact_id)
+            rows.append((self.scope, artifact_id, content, expires))
         with closing(self._connect()) as connection, connection:
-            connection.execute(
-                "INSERT OR REPLACE INTO artifacts VALUES (?,?,?,?)",
-                (self.scope, artifact_id, content, self.clock() + self.ttl_seconds),
-            )
-        return artifact_id
+            connection.executemany("INSERT OR REPLACE INTO artifacts VALUES (?,?,?,?)", rows)
+        return ids
 
     def get(self, artifact_id: str) -> str:
         """Read an unexpired original and verify its digest.
@@ -165,3 +181,13 @@ class ContextArtifactStore:
         with closing(self._connect()) as connection:
             rows = connection.execute("SELECT body FROM reports WHERE scope=? ORDER BY rowid DESC LIMIT ?", (self.scope, limit)).fetchall()
         return [json.loads(row[0]) for row in rows]
+
+    def last_prefix_hash(self) -> str | None:
+        """Return the prefix hash of the most recent admitted report in this scope."""
+        with closing(self._connect()) as connection:
+            rows = connection.execute("SELECT body FROM reports WHERE scope=? ORDER BY rowid DESC LIMIT 20", (self.scope,)).fetchall()
+        for (body,) in rows:
+            data = json.loads(body)
+            if data.get("status") == "admitted" and isinstance(data.get("prefix_hash"), str) and data["prefix_hash"]:
+                return data["prefix_hash"]
+        return None

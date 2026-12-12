@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from deepagents.context_assembly.models import KINDS, AssemblyPolicy, AssemblyReport, ContextBudgetError, ContextMaterial, Decision, Kind, Task
-from deepagents.context_assembly.selection import excerpt, quotas_for, rank, task_for
+from deepagents.context_assembly.selection import Scorer, excerpt, quotas_for, rank_materials, task_for
 
 if TYPE_CHECKING:
     from deepagents.context_assembly.storage import ContextArtifactStore
@@ -38,6 +38,7 @@ class AssemblyResult:
 
 Measure = Callable[[Sequence[Selection]], int]
 Charge = Callable[[Selection], int]
+PrefixHash = Callable[[Sequence[Selection]], str]
 
 
 class ContextAssembler:
@@ -49,6 +50,7 @@ class ContextAssembler:
         count_text: Counter used for local category charges and excerpts.
         counter_name: Human-readable accounting implementation.
         counting_mode: Whether accounting is estimated or provider-supplied.
+        scorer: Optional custom relevance scorer overriding deterministic BM25-lite.
     """
 
     def __init__(
@@ -59,10 +61,12 @@ class ContextAssembler:
         count_text: Callable[[str], int],
         counter_name: str,
         counting_mode: str = "estimate",
+        scorer: Scorer | None = None,
     ) -> None:
         """Configure a stateless planner around an explicitly scoped store."""
         self.policy, self.store = policy, store
         self.count_text, self.counter_name, self.counting_mode = count_text, counter_name, counting_mode
+        self.scorer = scorer
 
     def assemble(
         self,
@@ -71,6 +75,8 @@ class ContextAssembler:
         *,
         measure: Callable[[Sequence[Selection]], int],
         charge: Callable[[Selection], int] | None = None,
+        prefix_hash_fn: PrefixHash | None = None,
+        offloaded_tool_outputs: int = 0,
     ) -> AssemblyResult:
         """Persist sources, allocate, select, and admit one outgoing request.
 
@@ -79,6 +85,8 @@ class ContextAssembler:
             materials: Candidate evidence, history groups, and tool schemas.
             measure: Measures the fully rendered request for a proposed selection.
             charge: Measures one candidate's category charge including its envelope.
+            prefix_hash_fn: Optional callback returning a digest of the cache-stable prefix.
+            offloaded_tool_outputs: Count of oversized tool messages offloaded prior to assembly.
 
         Raises:
             ContextBudgetError: Mandatory content or a required source cannot fit.
@@ -86,47 +94,95 @@ class ContextAssembler:
         if len(materials) > self.policy.max_materials or len({item.id for item in materials}) != len(materials):
             msg = "Too many materials or duplicate material IDs"
             raise ValueError(msg)
-        candidates = [Selection(item, item.content, self.store.put(item.content)) for item in materials]
+        artifact_ids = self.store.put_many([item.content for item in materials])
+        candidates = [Selection(item, item.content, artifact_id) for item, artifact_id in zip(materials, artifact_ids, strict=True)]
         task = task_for(query, self.policy)
         before, fixed = measure(candidates), measure(())
-        quotas = quotas_for(task, max(self.policy.input_limit - fixed, 0))
         cost = charge or (lambda selected: self.count_text(selected.text))
+        scores = rank_materials(materials, query, scorer=self.scorer)
+        quotas: dict[Kind, int] | None = None
         selected: list[Selection] = []
         reasons: dict[str, str] = {}
         try:
-            required = self._required(candidates, query)
+            required = self._required(candidates, scores)
             self._seed_required(candidates, required, selected, measure, cost, query)
             remaining = max(self.policy.input_limit - measure(selected), 0)
             mandatory_costs = self._category_costs(selected, cost)
             quotas = {kind: value + mandatory_costs[kind] for kind, value in quotas_for(task, remaining).items()}
-            ordered = sorted(candidates, key=lambda item: (-rank(item.material, query), item.material.id))
+            ordered = sorted(candidates, key=lambda item: (-scores[item.material.id], item.material.id))
             self._pack(ordered, selected, reasons, measure, cost, query, quotas=quotas)
             self._pack(ordered, selected, reasons, measure, cost, query)
             self._check_final(selected, measure)
         except ContextBudgetError as error:
+            if quotas is None:
+                quotas = quotas_for(task, max(self.policy.input_limit - fixed, 0))
             reasons.update({item.material.id: str(error) for item in candidates})
-            report = self._report(candidates, selected, reasons, task, before, measure(selected), quotas, cost, status="rejected")
+            report = self._report(
+                candidates,
+                selected,
+                reasons,
+                task,
+                before,
+                measure(selected),
+                quotas,
+                cost,
+                status="rejected",
+                offloaded_tool_outputs=offloaded_tool_outputs,
+            )
             self.store.save_report(report)
             raise
-        report = self._report(candidates, selected, reasons, task, before, measure(selected), quotas, cost)
+        prefix_hash = prefix_hash_fn(selected) if prefix_hash_fn else ""
+        prior_hash = self.store.last_prefix_hash() if prefix_hash else None
+        cache_prefix_stable = (prefix_hash == prior_hash) if (prefix_hash and prior_hash is not None) else None
+        report = self._report(
+            candidates,
+            selected,
+            reasons,
+            task,
+            before,
+            measure(selected),
+            quotas,
+            cost,
+            prefix_hash=prefix_hash,
+            cache_prefix_stable=cache_prefix_stable,
+            offloaded_tool_outputs=offloaded_tool_outputs,
+        )
         self.store.save_report(report)
         return AssemblyResult(tuple(selected), report)
 
-    def _required(self, candidates: list[Selection], query: str) -> set[str]:
+    def _required(self, candidates: list[Selection], scores: dict[str, float]) -> set[str]:
         required = {item.material.id for item in candidates if item.material.required}
         for source in self.policy.required_sources:
             matches = [item for item in candidates if item.material.source == source]
             if not matches:
                 msg = f"Required source is absent: {source}"
                 raise ContextBudgetError(msg)
-            required.add(max(matches, key=lambda item: (rank(item.material, query), item.material.id)).material.id)
+            required.add(max(matches, key=lambda item: (scores[item.material.id], item.material.id)).material.id)
         return required
 
     def _small(self, candidate: Selection, query: str, target: int) -> Selection:
         if candidate.material.verbatim:
             return candidate
-        text = excerpt(candidate.material, query, self.count_text, target)
+        text = excerpt(
+            candidate.material,
+            query,
+            self.count_text,
+            target,
+            neighbor_window=self.policy.neighbor_window,
+        )
         return replace(candidate, text=text) if text else candidate
+
+    def _variants(self, candidate: Selection, query: str) -> Iterator[Selection]:
+        """Yield candidate representations lazily, avoiding redundant work on verbatim items."""
+        yield candidate
+        if candidate.material.verbatim:
+            return
+        seen_texts = {candidate.text}
+        for target in self.policy.excerpt_targets:
+            variant = self._small(candidate, query, target)
+            if variant.text not in seen_texts:
+                seen_texts.add(variant.text)
+                yield variant
 
     def _seed_required(
         self,
@@ -140,10 +196,11 @@ class ContextAssembler:
         if measure(()) > self.policy.input_limit:
             msg = "Fixed system instructions and request settings exceed the input budget"
             raise ContextBudgetError(msg)
+        default_seed_target = next((target for target in reversed(self.policy.excerpt_targets) if target > 0), 128)
         for item in candidates:
             if item.material.id in required:
                 # Seed exact protected facts before spending space on optional context.
-                target = 0 if item.material.protected else 128
+                target = 0 if item.material.protected else default_seed_target
                 small = self._small(item, query, target)
                 selected.append(small)
         if not self._fits(selected, measure, cost):
@@ -179,8 +236,7 @@ class ContextAssembler:
                 reasons[item.material.id] = "exact same-source duplicate"
                 continue
             remainder = [entry for entry in selected if entry.material.id != item.material.id]
-            variants = (item, self._small(item, query, 256), self._small(item, query, 128), self._small(item, query, 0))
-            for variant in variants:
+            for variant in self._variants(item, query):
                 proposal = [*remainder, variant]
                 if self._fits(proposal, measure, cost) and self._quota_fits(proposal, cost, quotas):
                     selected[:] = proposal
@@ -219,6 +275,9 @@ class ContextAssembler:
         cost: Charge,
         *,
         status: str = "admitted",
+        prefix_hash: str = "",
+        cache_prefix_stable: bool | None = None,
+        offloaded_tool_outputs: int = 0,
     ) -> AssemblyReport:
         retained = {item.material.id: item for item in selected}
         decisions = tuple(
@@ -249,4 +308,7 @@ class ContextAssembler:
             self._category_costs(selected, cost),
             decisions,
             status,
+            prefix_hash,
+            cache_prefix_stable,
+            offloaded_tool_outputs,
         )

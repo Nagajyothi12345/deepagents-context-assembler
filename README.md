@@ -1,42 +1,51 @@
-# Deep Agents Dynamic Context Assembly
+# Deep Agents Dynamic Context Assembler
 
-An experimental extension to [LangChain Deep Agents](https://github.com/langchain-ai/deepagents) that prepares each model request with explicit evidence selection, protected facts, input-budget admission, recoverable originals, and decision reports.
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-The extension is opt-in through `create_deep_agent(context_assembler=...)`. The surrounding agent harness comes from the upstream Deep Agents codebase; this context-assembly feature is a local contribution and is **not an official LangChain release** or part of the published `deepagents` package.
+An opt-in **context-engineering extension** for [LangChain Deep Agents](https://github.com/langchain-ai/deepagents) that prepares every model call with explicit evidence selection, protected facts, strict input-budget admission, automatic large-tool-output offloading, structured working memory, KV-cache prefix stability, recoverable originals, and durable decision reports.
 
-## Why it exists
+> **Attribution & Scope:** The extension is opt-in via `create_deep_agent(context_assembler=...)` and adds **zero new required runtime dependencies**. The surrounding harness comes from upstream LangChain Deep Agents (`0.7.40`, commit `0e76f59e1fd9df53ff5c5f55856a2ace0dc4ce26`, MIT license retained); this context-assembly extension is an independent local contribution and **not an official LangChain release**.
 
-Long-running agents accumulate conversation history, tool schemas, and external evidence. Sending everything can exceed a model's input limit; keeping only the beginning can remove the facts needed to answer a question. This extension builds and measures the complete outgoing request, preserves required input, selects optional evidence under a policy, and records what it included or omitted.
+---
 
-For example, a research comparison can require one finding from each source, retain those protected statements, and use remaining capacity for other relevant material. If required content cannot fit, the request is rejected before it reaches the model.
-
-## What the extension adds
-
-- **Request accounting and admission:** measure the rendered model request against a configured input budget.
-- **Evidence selection:** choose task-relevant history and caller-supplied materials using deterministic profiles and ranking.
-- **Protected content:** retain required facts and sources before optional material.
-- **Recoverable originals:** store full source content in scoped SQLite artifacts before selecting or shortening it.
-- **Decision reports:** persist selected candidates, omissions, counts, and reasons for review.
-- **SDK integration:** install the middleware only when the application opts in; the existing agent path remains available without it.
-
-The default counter estimates UTF-8 bytes; it is not a provider tokenizer or a billed-token meter. Use a validated provider-specific counter before making provider-token claims.
-
-## Request flow
+## Architecture & Request Flow
 
 ```mermaid
 flowchart LR
-    I[History, tools, and supplied materials] --> V[Validate supported request]
-    V --> S[Select required and relevant context]
-    S --> C[Measure complete request]
-    C -->|Within budget| A[Persist report and send to model]
-    C -->|Required input cannot fit| R[Reject before model call]
-    S --> O[(Store original content for recovery)]
-    A --> M[Model response or tool calls]
+    I[History, Tools, Working Memory & Materials] --> T[Tool-Output Offloading]
+    T --> V[Validate Supported Request]
+    V --> S[BM25-Lite / Pluggable Ranking & Neighbor-Aware Excerpts]
+    S --> P[Protected Content & Lazy Packing]
+    P --> C[Full-Request Budget Accounting]
+    C -->|Within Budget| A[Persist Report, Track KV-Cache Hash & Send to Model]
+    C -->|Required Input Exceeds Budget| R[Fail Closed Before Model Call]
+    S --> O[(Scoped SQLite Artifact Store)]
+    T --> O
+    A --> M[Model Response or Recovery Tool Call]
 ```
 
-## Quick start
+---
 
-Requirements: Python 3.11 or later and [`uv`](https://docs.astral.sh/uv/).
+## What the Extension Adds
+
+| Capability | Description |
+| :--- | :--- |
+| **Full-Request Accounting & Admission** | Measures the complete rendered model request (system prompt, tool schemas, history, evidence) against a configured budget and fails closed if required content cannot fit. Includes UTF-8 byte default, `RequestCounter.char_estimate()`, and optional lazy `RequestCounter.from_tiktoken()`. |
+| **Corpus-Aware Evidence Selection** | Deterministic task profiles, **BM25-lite** ranking (plus optional pluggable `scorer` callback), deduplication, and order-preserving **neighbor-aware passage extraction** (`neighbor_window` + `[...]` markers) so qualifiers adjacent to protected facts survive. |
+| **Protected Content & Working Memory** | Pins required facts/sources before optional evidence and provides `WorkingMemory` for structured cross-turn scratchpad state. |
+| **Automatic Tool-Output Offloading** | Automatically offloads oversized `ToolMessage` payloads (`tool_output_offload_threshold`) to scoped SQLite storage without mutating persisted LangGraph state. |
+| **KV-Cache Stability Tracking** | Deterministic tool ordering (`cache_friendly=True`) with `prefix_hash` and `cache_prefix_stable` metrics recorded in `AssemblyReport`. |
+| **Recoverable Originals & Decision Reports** | Persists original content in batched SQLite transactions (`put_many`) with expiry/integrity checks and exposes a recovery tool so the agent can inspect full source text on demand. |
+
+---
+
+## Quick Start
+
+### Prerequisites
+- Python **3.11+** and [`uv`](https://docs.astral.sh/uv/)
+
+### Run the Offline End-to-End Demo
 
 ```bash
 cd libs/deepagents
@@ -44,34 +53,54 @@ uv sync --all-groups --frozen
 uv run --no-sync python scripts/context_assembly_demo.py --out results/context-assembly
 ```
 
-The demo uses deterministic fixtures and a fake chat model. It makes no provider call. The extension is not installed by `uv add deepagents` from PyPI; use this source checkout for the opt-in feature.
+The demo uses deterministic fixtures and a fake chat model (no external API call required).
 
-For application integration, configuration options, recovery behavior, examples, and troubleshooting, see the [complete implementation guide](docs/context-assembly/guide.md).
+### Run the Extension Test Suite
 
-## Where the implementation lives
+```bash
+cd libs/deepagents
+uv run --no-sync pytest tests/unit_tests/context_assembly/
+```
+
+---
+
+## Where the Implementation Lives
 
 ```text
 libs/deepagents/deepagents/context_assembly/
-├── models.py                 # Policy, material, result, and report contracts
-├── counting.py               # Full-request counting contracts
-├── selection.py              # Task profiles, ranking, and excerpts
-├── planner.py                # Required selection, allocation, and admission
-└── storage.py                # Scoped original-content and report storage
+├── __init__.py               # Public extension exports
+├── models.py                 # Policy, material, result, and AssemblyReport contracts
+├── counting.py               # Full-request accounting, char_estimate & tiktoken helpers
+├── selection.py              # Task profiles, BM25-lite / pluggable ranking & neighbor excerpts
+├── memory.py                 # Structured cross-turn WorkingMemory scratchpad
+├── planner.py                # Required selection, lazy packing, budget admission & reports
+└── storage.py                # Scoped SQLite originals, batched put_many, expiry & recovery
 
-libs/deepagents/deepagents/middleware/context_assembly.py  # SDK adapter and recovery tool
-libs/deepagents/deepagents/graph.py                        # Optional agent-factory integration
-libs/deepagents/scripts/context_assembly_demo.py           # Offline end-to-end demonstration
-libs/deepagents/tests/unit_tests/context_assembly/         # Extension behavior tests
+libs/deepagents/deepagents/middleware/context_assembly.py   # SDK middleware, tool offloading & recovery tool
+libs/deepagents/deepagents/graph.py                         # Opt-in `create_deep_agent(context_assembler=...)`
+libs/deepagents/scripts/context_assembly_demo.py            # Offline end-to-end demonstration
+libs/deepagents/tests/unit_tests/context_assembly/          # Unit & v2 upgrade test suite (85 tests)
 ```
 
-This checkout retains the upstream Deep Agents monorepo and MIT license. The extension is based on upstream commit `0e76f59e1fd9df53ff5c5f55856a2ace0dc4ce26` (SDK version `0.7.40`). See the [architecture and research notes](docs/context-assembly/architecture-and-research.md) and [provenance record](docs/context-assembly/provenance.json).
+---
 
-## Validation and boundaries
+## Documentation
 
-The recorded local validation covered the extension tests, the SDK suite, sandbox checks, offline lock verification, packaging, and the offline example. The detailed reports are generated under the Git-ignored `libs/deepagents/results/` directory; they are not included in this source tree. Validation was local and does not establish hosted CI behavior or provider-specific answer quality.
+- [Complete Implementation Guide](docs/context-assembly/guide.md) — integration, configuration, recovery behavior, examples, and troubleshooting
+- [Implementation Notes & v2 Upgrade Summary](docs/context-assembly/implementation-notes.md)
+- [Architecture & Research Notes](docs/context-assembly/architecture-and-research.md)
+- [Provenance Record](docs/context-assembly/provenance.json)
 
-The extension does not crawl or index documents, call an LLM provider by itself, guarantee better answers, or estimate billed tokens unless a validated provider-specific counter is supplied. SQLite artifacts are not encrypted, and application-controlled scopes do not replace authentication or authorization. Read the guide's [security and operational notes](docs/context-assembly/guide.md#17-operation-and-troubleshooting) before integrating it.
+---
 
-## License and attribution
+## Validation & Boundaries
 
-MIT. The upstream Deep Agents license and attribution are retained. See [LICENSE](LICENSE) and the [upstream repository](https://github.com/langchain-ai/deepagents).
+- Local validation covers **85 unit tests** (93% statement coverage, `ruff` and `ty` clean), SDK checks, and the offline demo. Generated validation artifacts under `libs/deepagents/results/` are Git-ignored.
+- The default counter estimates UTF-8 bytes rather than provider-billed tokens; supply a validated provider tokenizer for exact billing alignment.
+- SQLite artifacts are not encrypted at rest, and application-controlled scopes do not replace authentication or authorization. See [Operation & Troubleshooting](docs/context-assembly/guide.md#17-operation-and-troubleshooting).
+
+---
+
+## License & Attribution
+
+MIT. Upstream Deep Agents license and attribution are retained. See [LICENSE](LICENSE) and the [upstream repository](https://github.com/langchain-ai/deepagents).

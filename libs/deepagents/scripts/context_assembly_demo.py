@@ -16,10 +16,10 @@ from typing import TYPE_CHECKING
 
 from langchain.agents.middleware.types import ModelRequest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from deepagents import ContextAssemblyMiddleware, create_deep_agent
-from deepagents.context_assembly import AssemblyPolicy, ContextArtifactStore, ContextBudgetError, ContextMaterial
+from deepagents.context_assembly import AssemblyPolicy, ContextArtifactStore, ContextBudgetError, ContextMaterial, WorkingMemory
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -111,6 +111,53 @@ def fixtures() -> list[tuple[str, str, list[ContextMaterial], int]]:
     ]
 
 
+def multi_turn_and_offload_checks(output: Path) -> dict[str, object]:
+    """Demonstrate dual-form tool-output offloading, KV-cache stability, and WorkingMemory."""
+    store = ContextArtifactStore(output / "artifacts.sqlite", scope="v2-capabilities")
+    memory = WorkingMemory()
+    memory.add(
+        "Clone Ab-7 has IC50 = 3.2 nM at pH 5.0.",
+        source="assay-table",
+        fact_id="ab7-ic50",
+        protected=("IC50 = 3.2 nM", "pH 5.0"),
+    )
+    assembler = ContextAssemblyMiddleware(
+        AssemblyPolicy(12000, output_reserve=1000, tool_output_offload_threshold=400, cache_friendly=True),
+        store,
+        materials=lambda _req: memory.to_materials(),
+    )
+    model = GenericFakeChatModel(messages=iter(["unused", "unused"]))
+    system = SystemMessage("Compare experimental results with exact provenance.")
+    big_log = "\n".join(f"line-{index}: screening metric output" for index in range(1, 200))
+
+    req1 = ModelRequest(
+        model=model,
+        system_message=system,
+        messages=[
+            HumanMessage("Inspect the screening log"),
+            AIMessage(content="", tool_calls=[{"id": "call-1", "name": "read_log", "args": {}}]),
+            ToolMessage(content=big_log, tool_call_id="call-1"),
+        ],
+    )
+    _, report1 = assembler.prepare(req1)
+
+    req2 = ModelRequest(
+        model=model,
+        system_message=system,
+        messages=[HumanMessage("Inspect the screening log"), AIMessage("Done."), HumanMessage("What is Ab-7 IC50?")],
+    )
+    prepared2, report2 = assembler.prepare(req2)
+    visible2 = "\n".join(message.text for message in prepared2.messages)
+    return {
+        "offloaded_tool_outputs_turn1": report1.offloaded_tool_outputs,
+        "turn1_final_units": report1.final_tokens,
+        "turn1_prefix_hash": report1.prefix_hash[:16],
+        "turn2_prefix_hash": report2.prefix_hash[:16],
+        "turn2_cache_prefix_stable": report2.cache_prefix_stable,
+        "working_memory_fact_retained": "IC50 = 3.2 nM" in visible2 and "pH 5.0" in visible2,
+    }
+
+
 def evaluate(output: Path) -> dict[str, object]:
     """Measure deterministic retention, local accounting, and assembly latency.
 
@@ -157,6 +204,7 @@ def evaluate(output: Path) -> dict[str, object]:
     result = {
         "scope": "offline evidence retention; UTF-8 estimate units; no LLM quality or paid API measurement",
         "cases": cases,
+        "v2_capabilities": multi_turn_and_offload_checks(output),
         "sdk_smoke": sdk_smoke(output),
     }
     (output / "comparison.json").write_text(json.dumps(result, indent=2) + "\n")

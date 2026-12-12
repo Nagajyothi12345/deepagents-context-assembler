@@ -13,11 +13,12 @@ The implementation is based on `langchain-ai/deepagents` commit `0e76f59e1fd9df5
 | Responsibility | Owner |
 |---|---|
 | Policy, materials, report contracts | `libs/deepagents/deepagents/context_assembly/models.py` |
-| Complete visible-request counting | `libs/deepagents/deepagents/context_assembly/counting.py` |
-| Task profiles, ranking, excerpts | `libs/deepagents/deepagents/context_assembly/selection.py` |
-| Mandatory selection, allocation, admission, reports | `libs/deepagents/deepagents/context_assembly/planner.py` |
-| Scoped originals, expiry, integrity, recovery | `libs/deepagents/deepagents/context_assembly/storage.py` |
-| SDK request adaptation and recovery tool | `libs/deepagents/deepagents/middleware/context_assembly.py` |
+| Complete visible-request counting & tokenizer helpers | `libs/deepagents/deepagents/context_assembly/counting.py` |
+| Task profiles, BM25-lite/pluggable ranking, neighbor-aware excerpts | `libs/deepagents/deepagents/context_assembly/selection.py` |
+| Structured working memory scratchpad | `libs/deepagents/deepagents/context_assembly/memory.py` |
+| Mandatory selection, lazy packing, admission, reports | `libs/deepagents/deepagents/context_assembly/planner.py` |
+| Scoped originals, batched writes, expiry, integrity, recovery | `libs/deepagents/deepagents/context_assembly/storage.py` |
+| SDK request adaptation, tool offloading, KV-cache metrics, recovery tool | `libs/deepagents/deepagents/middleware/context_assembly.py` |
 | Main/subagent opt-in installation | `libs/deepagents/deepagents/graph.py` |
 | Reproducible offline demonstration | `libs/deepagents/scripts/context_assembly_demo.py` |
 | Behavior and regression coverage | `libs/deepagents/tests/unit_tests/context_assembly/` |
@@ -25,6 +26,14 @@ The implementation is based on `langchain-ai/deepagents` commit `0e76f59e1fd9df5
 ## Validation progression
 
 The original plan specified 48 behavior cases. Edge-case review expanded that to 58. The public-use review expanded it to 75 and corrected tight required-evidence budgets, interleaved tool-call handling, reserved recovery names, storage argument validation, mutable preservation inputs, and blocking asynchronous preparation.
+
+The v2 context-engineering upgrade expanded coverage to **85 unit tests (93% statement coverage, `ruff` and `ty` clean)** and added:
+- Redundancy removal: centralized `canonical_json`, precomputed tool schemas per `prepare()`, lazy variant packing (skipping redundant excerpt generation on `verbatim=True` items), policy-configurable `excerpt_targets`, and single-transaction `ContextArtifactStore.put_many()`.
+- Order-preserving, neighbor-aware passage extraction (`neighbor_window` + `[...]` span markers) so qualifiers and negations adjacent to protected facts survive.
+- Corpus-aware BM25-lite deterministic ranking plus an optional pluggable `scorer` callback.
+- Automatic dual-form `ToolMessage` offloading (`tool_output_offload_threshold`) without mutating persisted LangGraph state.
+- KV-cache-friendly deterministic tool ordering (`cache_friendly=True`) plus `prefix_hash` and `cache_prefix_stable` tracking in `AssemblyReport`.
+- Optional `RequestCounter.char_estimate()` and lazy `RequestCounter.from_tiktoken()` constructors, plus `WorkingMemory` for structured cross-turn facts.
 
 The recorded validation scope and results are summarized in the implementation guide. Detailed generated reports remain local and Git-ignored.
 
